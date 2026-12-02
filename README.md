@@ -72,6 +72,19 @@ See the [Installation](https://github.com/V1ck3s/octo-fiesta/wiki/Installation) 
 
 See the [Configuration](https://github.com/V1ck3s/octo-fiesta/wiki/Configuration) wiki page for all available settings.
 
+### Apple Music catalog and downloads
+
+Set `MUSIC_SERVICE=AppleMusic` and `APPLE_MUSIC_STOREFRONT` (for example `us`).
+Octo-Fiesta uses Apple's public iTunes Search and Lookup APIs for catalog search and metadata;
+they do not require an Apple developer token. Downloads are submitted
+to the adjacent Apple Music Downloader service through `APPLE_MUSIC_DOWNLOADER_URL`.
+These public endpoints may throttle requests.
+The AMDL download output directory must be mounted at the same path in Octo-Fiesta so
+the completed audio can enter Octo-Fiesta's normal tagging and library registration
+pipeline. Both services must use compatible storefronts. This provider currently
+supports song and album catalog metadata; artist discovery, Apple playlists, and direct
+Apple Music streaming are not implemented.
+
 ### Getting Credentials
 
 - [Getting Deezer Credentials (ARL Token)](https://github.com/V1ck3s/octo-fiesta/wiki/Getting-Deezer-Credentials-(ARL-Token))

@@ -105,7 +105,8 @@ public enum MusicService
     /// <summary>
     /// Tidal music service, using your own account through Tidal's official API
     /// </summary>
-    Tidal
+    Tidal,
+    AppleMusic
 }
 
 public class SubsonicSettings

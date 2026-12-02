@@ -5,6 +5,7 @@ using octo_fiesta.Services.Qobuz;
 using octo_fiesta.Services.SquidWTF;
 using octo_fiesta.Services.Tidal;
 using octo_fiesta.Services.Yandex;
+using octo_fiesta.Services.AppleMusic;
 using octo_fiesta.Services.Local;
 using octo_fiesta.Services.Lyrics;
 using octo_fiesta.Services.Validation;
@@ -46,6 +47,7 @@ builder.Services.Configure<TidalSettings>(
     builder.Configuration.GetSection("Tidal"));
 builder.Services.Configure<YandexSettings>(
     builder.Configuration.GetSection("Yandex"));
+builder.Services.Configure<AppleMusicSettings>(builder.Configuration.GetSection("AppleMusic"));
 builder.Services.Configure<LyricsSettings>(
     builder.Configuration.GetSection("Lyrics"));
 
@@ -141,6 +143,11 @@ else if (musicService == MusicService.Yandex)
     }
     builder.Services.AddSingleton<IMusicMetadataService, YandexMetadataService>();
     builder.Services.AddSingleton<IDownloadService, YandexDownloadService>();
+}
+else if (musicService == MusicService.AppleMusic)
+{
+    builder.Services.AddSingleton<IMusicMetadataService, AppleMusicMetadataService>();
+    builder.Services.AddSingleton<IDownloadService, AppleMusicDownloadService>();
 }
 else
 {
