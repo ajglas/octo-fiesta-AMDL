@@ -1,4 +1,5 @@
 ### Apple Music catalog and downloads
+The Apple Music provider relies on an external service running the [AMDL](https://github.com/AMDL-Web/apple-music-downloader) server. Once authenticated in its WebUI, configure the options below:
 
 Set `MUSIC_SERVICE=AppleMusic` and `APPLE_MUSIC_STOREFRONT` (for example `us`).
 Octo-Fiesta uses Apple's public iTunes Search and Lookup APIs for catalog search and metadata;
