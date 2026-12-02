@@ -63,6 +63,6 @@ public class AppleMusicMetadataServiceTests
     {
         public string? Authorization {get;private set;} public string? RequestUri {get;private set;}
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)
-        { Authorization=request.Headers.Authorization?.ToString();RequestUri=request.RequestUri?.ToString();return Task.FromResult(respond(request)); }
+        { Authorization=request.Headers.Authorization?.ToString();RequestUri=request.RequestUri?.AbsoluteUri;return Task.FromResult(respond(request)); }
     }
 }
