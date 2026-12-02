@@ -11,38 +11,6 @@ pipeline. Both services must use compatible storefronts. This provider currently
 supports song and album catalog metadata; artist discovery, Apple playlists, and direct
 Apple Music streaming are not implemented.
 
-### Getting Credentials
-
-- [Getting Deezer Credentials (ARL Token)](https://github.com/V1ck3s/octo-fiesta/wiki/Getting-Deezer-Credentials-(ARL-Token))
-- [Getting Qobuz Credentials (User ID & Token)](https://github.com/V1ck3s/octo-fiesta/wiki/Getting-Qobuz-Credentials-(User-ID-&-Token))
-- [Getting Tidal Credentials (OAuth Tokens)](https://github.com/V1ck3s/octo-fiesta/wiki/Getting-Tidal-Credentials-(OAuth-Tokens))
-- **SquidWTF** (deprecated): No credentials needed
-- **Yandex**: credentials may be obtained by authorizing official Yandex Music OAuth client [here](https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d). After authorization OAuth token will appear in the address bar in `#access_token=` fragment
-
-## Architecture
-
-```
-┌─────────────────┐     ┌──────────────────┐     ┌─────────────────┐
-│  Subsonic       │────▶│   Octo-Fiesta    │────▶│   Navidrome     │
-│  Client         │◀────│   (Proxy)        │◀────│   Server        │
-│  (Aonsoku)      │     │                  │     │                 │
-└─────────────────┘     └────────┬─────────┘     └─────────────────┘
-                                 │
-                                 ▼
-                        ┌─────────────────┐
-                        │ Music Providers │
-                        │  - Deezer       │
-                        │  - Qobuz        │
-                        │  - Tidal        │
-                        │  - Yandex       │
-                        └─────────────────┘
-```
-
-## Limitations
-
-- **Playlist Search**: Streaming provider playlists appear in global search but may not show in the Playlists tab due to client-side filtering.
-- **Playlist Display**: Due to Subsonic API limitations, playlists appear at the end of the album list with a music note icon. See [Playlists](https://github.com/V1ck3s/octo-fiesta/wiki/Playlists) for details.
-- **Token Expiration**: Provider authentication tokens expire and need periodic refresh.
 
 ## Documentation
 
