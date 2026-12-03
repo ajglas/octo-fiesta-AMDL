@@ -719,7 +719,16 @@ public class SubsonicController : ControllerBase
 
         if (string.IsNullOrWhiteSpace(artistName))
         {
-            return _responseBuilder.CreateError(format, 10, "Missing artist parameter");
+            // Artist is required for the provider merge, but newer Subsonic clients may
+            // identify the artist with `id` or send this endpoint without either value.
+            // Let the configured Subsonic server apply its own supported contract.
+            var localResult = await _proxyService.RelaySafeAsync("rest/getTopSongs", parameters);
+            if (localResult.Success && localResult.Body != null)
+            {
+                return File(localResult.Body, localResult.ContentType ?? "application/xml");
+            }
+
+            return _responseBuilder.CreateResponse(format, "topSongs", new { });
         }
 
         var count = int.TryParse(parameters.GetValueOrDefault("count", "50"), out var parsedCount) && parsedCount > 0

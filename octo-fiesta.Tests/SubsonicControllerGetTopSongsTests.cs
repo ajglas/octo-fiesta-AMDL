@@ -278,7 +278,7 @@ public class SubsonicControllerGetTopSongsTests
     }
 
     [Fact]
-    public async Task GetTopSongs_WithoutArtistParameter_ReturnsSubsonicError10()
+    public async Task GetTopSongs_WithoutArtistParameter_DelegatesToConfiguredSubsonicServer()
     {
         var controller = CreateController(
             new Dictionary<string, string> { { "f", "json" } },
@@ -286,10 +286,9 @@ public class SubsonicControllerGetTopSongsTests
 
         var result = await controller.GetTopSongs();
 
-        var json = Assert.IsType<JsonResult>(result);
-        using var doc = JsonSerializer.SerializeToDocument(json.Value!);
-        var error = doc.RootElement.GetProperty("subsonic-response").GetProperty("error");
-        Assert.Equal(10, error.GetProperty("code").GetInt32());
+        var response = Assert.IsType<FileContentResult>(result);
+        Assert.Equal("application/json", response.ContentType);
+        _mockMetadataService.Verify(x => x.SearchSongsAsync(It.IsAny<string>(), It.IsAny<int>()), Times.Never);
     }
 
     [Fact]

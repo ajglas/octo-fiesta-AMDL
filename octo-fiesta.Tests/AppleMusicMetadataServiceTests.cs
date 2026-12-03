@@ -79,6 +79,18 @@ public class AppleMusicMetadataServiceTests
         Assert.Equal("2",songs[0].ExternalId);
     }
 
+    [Fact]
+    public async Task SearchSongs_CachesRepeatedAmDlFailuresBriefly()
+    {
+        var handler=new StubHandler(_=>new HttpResponseMessage(HttpStatusCode.BadGateway));
+        var service=Create(handler);
+
+        Assert.Empty(await service.SearchSongsAsync("same query"));
+        Assert.Empty(await service.SearchSongsAsync("same query"));
+
+        Assert.Equal(1,handler.RequestCount);
+    }
+
     private static AppleMusicMetadataService Create(StubHandler handler,ExplicitFilter filter=ExplicitFilter.All)
     {
         var factory=new StubFactory(handler);
@@ -90,8 +102,10 @@ public class AppleMusicMetadataServiceTests
     { public HttpClient CreateClient(string name)=>new(handler); }
     private sealed class StubHandler(Func<HttpRequestMessage,HttpResponseMessage> respond):HttpMessageHandler
     {
+        private int _requestCount;
+        public int RequestCount=>Volatile.Read(ref _requestCount);
         public string? Authorization {get;private set;} public string? RequestUri {get;private set;}
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)
-        { Authorization=request.Headers.Authorization?.ToString();RequestUri=request.RequestUri?.AbsoluteUri;return Task.FromResult(respond(request)); }
+        { Interlocked.Increment(ref _requestCount);Authorization=request.Headers.Authorization?.ToString();RequestUri=request.RequestUri?.AbsoluteUri;return Task.FromResult(respond(request)); }
     }
 }

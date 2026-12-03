@@ -21,6 +21,13 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
     private readonly SubsonicSettings _subsonic;
     private readonly ILogger<AppleMusicMetadataService> _logger;
     private readonly ConcurrentDictionary<string, string> _albumIdsByNameAndArtist = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CatalogCacheEntry> _catalogCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<JsonElement?>>> _inFlightCatalogRequests = new(StringComparer.Ordinal);
+    private static readonly TimeSpan CatalogCacheDuration = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan CatalogFailureCacheDuration = TimeSpan.FromSeconds(30);
+    private const int MaxCatalogCacheEntries = 512;
+
+    private sealed record CatalogCacheEntry(JsonElement? Value, DateTimeOffset ExpiresAt);
 
     public AppleMusicMetadataService(
         IHttpClientFactory factory,
@@ -43,6 +50,26 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
 
     private async Task<JsonElement?> GetAsync(string path)
     {
+        if (_catalogCache.TryGetValue(path, out var cached))
+        {
+            if (cached.ExpiresAt > DateTimeOffset.UtcNow) return cached.Value;
+            _catalogCache.TryRemove(new KeyValuePair<string, CatalogCacheEntry>(path, cached));
+        }
+
+        var request = _inFlightCatalogRequests.GetOrAdd(path,
+            key => new Lazy<Task<JsonElement?>>(() => FetchCatalogAsync(key)));
+        try
+        {
+            return await request.Value;
+        }
+        finally
+        {
+            _inFlightCatalogRequests.TryRemove(new KeyValuePair<string, Lazy<Task<JsonElement?>>>(path, request));
+        }
+    }
+
+    private async Task<JsonElement?> FetchCatalogAsync(string path)
+    {
         try
         {
             using var response = await _client.GetAsync(path);
@@ -50,17 +77,36 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
             {
                 _logger.LogWarning("AMDL catalog request {Path} failed ({StatusCode})",
                     path.Split('?', 2)[0], (int)response.StatusCode);
+                CacheCatalogResponse(path, null, CatalogFailureCacheDuration);
                 return null;
             }
 
             using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
-            return document.RootElement.Clone();
+            var result = document.RootElement.Clone();
+            CacheCatalogResponse(path, result, CatalogCacheDuration);
+            return result;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
         {
             _logger.LogWarning(ex, "AMDL catalog request {Path} failed", path.Split('?', 2)[0]);
+            CacheCatalogResponse(path, null, CatalogFailureCacheDuration);
             return null;
         }
+    }
+
+    private void CacheCatalogResponse(string path, JsonElement? value, TimeSpan duration)
+    {
+        _catalogCache[path] = new CatalogCacheEntry(value, DateTimeOffset.UtcNow.Add(duration));
+        if (_catalogCache.Count <= MaxCatalogCacheEntries) return;
+
+        var now = DateTimeOffset.UtcNow;
+        foreach (var entry in _catalogCache)
+        {
+            if (entry.Value.ExpiresAt <= now)
+                _catalogCache.TryRemove(entry);
+        }
+        foreach (var entry in _catalogCache.Take(Math.Max(0, _catalogCache.Count - MaxCatalogCacheEntries)))
+            _catalogCache.TryRemove(entry);
     }
 
     private async Task<JsonElement?> LookupAsync(string type, string id)
