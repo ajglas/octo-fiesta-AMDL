@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -23,8 +24,14 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
     private readonly ConcurrentDictionary<string, string> _albumIdsByNameAndArtist = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CatalogCacheEntry> _catalogCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<JsonElement?>>> _inFlightCatalogRequests = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _catalogRequestGate = new(1, 1);
+    private readonly object _catalogCircuitLock = new();
+    private DateTimeOffset _catalogPausedUntil = DateTimeOffset.MinValue;
+    private int _catalogFailureStreak;
     private static readonly TimeSpan CatalogCacheDuration = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CatalogFailureCacheDuration = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan CatalogInitialBackoff = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan CatalogMaximumBackoff = TimeSpan.FromMinutes(5);
     private const int MaxCatalogCacheEntries = 512;
 
     private sealed record CatalogCacheEntry(JsonElement? Value, DateTimeOffset ExpiresAt);
@@ -70,29 +77,71 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
 
     private async Task<JsonElement?> FetchCatalogAsync(string path)
     {
+        if (IsCatalogPaused()) return null;
+
+        await _catalogRequestGate.WaitAsync();
         try
         {
+            // A preceding request may have opened the circuit while this one waited.
+            if (IsCatalogPaused()) return null;
+
             using var response = await _client.GetAsync(path);
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning("AMDL catalog request {Path} failed ({StatusCode})",
                     path.Split('?', 2)[0], (int)response.StatusCode);
                 CacheCatalogResponse(path, null, CatalogFailureCacheDuration);
+                if (IsCatalogThrottleOrUpstreamFailure(response.StatusCode)) OpenCatalogCircuit();
                 return null;
             }
 
             using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
             var result = document.RootElement.Clone();
             CacheCatalogResponse(path, result, CatalogCacheDuration);
+            CloseCatalogCircuit();
             return result;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
         {
             _logger.LogWarning(ex, "AMDL catalog request {Path} failed", path.Split('?', 2)[0]);
             CacheCatalogResponse(path, null, CatalogFailureCacheDuration);
+            OpenCatalogCircuit();
             return null;
         }
+        finally
+        {
+            _catalogRequestGate.Release();
+        }
     }
+
+    private bool IsCatalogPaused()
+    {
+        lock (_catalogCircuitLock)
+            return _catalogPausedUntil > DateTimeOffset.UtcNow;
+    }
+
+    private void OpenCatalogCircuit()
+    {
+        lock (_catalogCircuitLock)
+        {
+            _catalogFailureStreak = Math.Min(_catalogFailureStreak + 1, 4);
+            var seconds = Math.Min(CatalogInitialBackoff.TotalSeconds * Math.Pow(2, _catalogFailureStreak - 1), CatalogMaximumBackoff.TotalSeconds);
+            _catalogPausedUntil = DateTimeOffset.UtcNow.AddSeconds(seconds);
+            _logger.LogWarning("Pausing AMDL catalog requests for {DelaySeconds}s after an upstream catalog failure", (int)seconds);
+        }
+    }
+
+    private void CloseCatalogCircuit()
+    {
+        lock (_catalogCircuitLock)
+        {
+            _catalogFailureStreak = 0;
+            _catalogPausedUntil = DateTimeOffset.MinValue;
+        }
+    }
+
+    private static bool IsCatalogThrottleOrUpstreamFailure(HttpStatusCode statusCode) =>
+        statusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout;
 
     private void CacheCatalogResponse(string path, JsonElement? value, TimeSpan duration)
     {

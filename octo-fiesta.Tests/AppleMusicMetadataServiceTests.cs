@@ -91,6 +91,18 @@ public class AppleMusicMetadataServiceTests
         Assert.Equal(1,handler.RequestCount);
     }
 
+    [Fact]
+    public async Task SearchSongs_PausesDifferentCatalogRequestsAfterUpstreamFailure()
+    {
+        var handler=new StubHandler(_=>new HttpResponseMessage(HttpStatusCode.BadGateway));
+        var service=Create(handler);
+
+        Assert.Empty(await service.SearchSongsAsync("first query"));
+        Assert.Empty(await service.SearchSongsAsync("different query"));
+
+        Assert.Equal(1,handler.RequestCount);
+    }
+
     private static AppleMusicMetadataService Create(StubHandler handler,ExplicitFilter filter=ExplicitFilter.All)
     {
         var factory=new StubFactory(handler);
