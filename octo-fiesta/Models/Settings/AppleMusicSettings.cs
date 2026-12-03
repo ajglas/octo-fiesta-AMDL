@@ -4,7 +4,7 @@ public sealed class AppleMusicSettings
 {
     /// <summary>Apple Music storefront, such as us or gb.</summary>
     public string Storefront { get; set; } = "us";
-    /// <summary>Base URL of the adjacent Apple Music Downloader service.</summary>
+    /// <summary>AMDL API base URL, including /api/v1/; used for catalog metadata and downloads.</summary>
     public string DownloaderUrl { get; set; } = "http://localhost:18080/api/v1/";
     /// <summary>How often to check a queued downloader job.</summary>
     public int PollIntervalSeconds { get; set; } = 2;

@@ -1,16 +1,17 @@
 ### Apple Music catalog and downloads
 The Apple Music provider relies on an external service running the [AMDL](https://github.com/AMDL-Web/apple-music-downloader) server. Once authenticated in its WebUI, configure the options below:
 
-Set `MUSIC_SERVICE=AppleMusic` and `APPLE_MUSIC_STOREFRONT` (for example `us`).
-Octo-Fiesta uses Apple's public iTunes Search and Lookup APIs for catalog search and metadata;
-they do not require an Apple developer token. Downloads are submitted
-to the adjacent Apple Music Downloader service through `APPLE_MUSIC_DOWNLOADER_URL`.
-These public endpoints may throttle requests.
+Set `Subsonic__MusicService=AppleMusic` and `AppleMusic__Storefront` (for example `us`).
+Octo-Fiesta uses the adjacent AMDL server's catalog API for search and metadata through
+`AppleMusic__DownloaderUrl` (or `AppleMusic:DownloaderUrl` in `appsettings.json`). Set it
+to the API base URL, including `/api/v1/`, for example
+`http://amdl:18080/api/v1/`. AMDL reads Apple's catalog through its own client and does not
+require an Apple developer token. Downloads use the same base URL.
 The AMDL download output directory must be mounted at the same path in Octo-Fiesta so
 the completed audio can enter Octo-Fiesta's normal tagging and library registration
 pipeline. Both services must use compatible storefronts. This provider currently
-supports song and album catalog metadata; artist discovery, Apple playlists, and direct
-Apple Music streaming are not implemented.
+supports song, album, artist and playlist metadata. Direct Apple Music streaming is not
+implemented.
 
 
 ## Documentation

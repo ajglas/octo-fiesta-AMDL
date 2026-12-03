@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
@@ -10,113 +11,389 @@ using octo_fiesta.Models.Subsonic;
 
 namespace octo_fiesta.Services.AppleMusic;
 
-/// <summary>Metadata from Apple's public iTunes Search and Lookup endpoints.</summary>
+/// <summary>Apple Music catalog metadata read through the adjacent AMDL backend.</summary>
 public sealed class AppleMusicMetadataService : IMusicMetadataService
 {
+    private const string Provider = "applemusic";
     private readonly HttpClient _client;
     private readonly AppleMusicSettings _settings;
     private readonly SubsonicSettings _subsonic;
     private readonly ILogger<AppleMusicMetadataService> _logger;
-    private const string Provider = "applemusic";
-    private const string SearchEndpoint = "search";
-    private const string LookupEndpoint = "lookup";
 
-    public AppleMusicMetadataService(IHttpClientFactory factory, IOptions<AppleMusicSettings> settings,
-        IOptions<SubsonicSettings> subsonic, ILogger<AppleMusicMetadataService> logger)
+    public AppleMusicMetadataService(
+        IHttpClientFactory factory,
+        IOptions<AppleMusicSettings> settings,
+        IOptions<SubsonicSettings> subsonic,
+        ILogger<AppleMusicMetadataService> logger)
     {
-        _client=factory.CreateClient(); _settings=settings.Value; _subsonic=subsonic.Value; _logger=logger;
-        _client.BaseAddress=new Uri("https://itunes.apple.com/");
-        _client.DefaultRequestHeaders.UserAgent.ParseAdd("OctoFiesta-AppleMusic/1.0");
-        _client.Timeout=TimeSpan.FromSeconds(15);
+        _settings = settings.Value;
+        _subsonic = subsonic.Value;
+        _logger = logger;
+        _client = factory.CreateClient();
+        var baseUrl = _settings.DownloaderUrl.TrimEnd('/') + "/";
+        _client.BaseAddress = new Uri(baseUrl, UriKind.Absolute);
+        _client.Timeout = TimeSpan.FromSeconds(20);
     }
 
-    private string Country => Uri.EscapeDataString(string.IsNullOrWhiteSpace(_settings.Storefront)?"us":_settings.Storefront.ToLowerInvariant());
-    private async Task<List<JsonElement>> RequestResultsAsync(string path)
+    private string Storefront => string.IsNullOrWhiteSpace(_settings.Storefront)
+        ? "us"
+        : _settings.Storefront.Trim().ToLowerInvariant();
+
+    private async Task<JsonElement?> GetAsync(string path)
     {
-        using var response=await _client.GetAsync(path);
-        if(!response.IsSuccessStatusCode)
+        try
         {
-            if(response.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.TooManyRequests)
-                _logger.LogWarning("Apple's public iTunes endpoint throttled or blocked a request ({StatusCode})",(int)response.StatusCode);
-            return new();
+            using var response = await _client.GetAsync(path);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("AMDL catalog request {Path} failed ({StatusCode})",
+                    path.Split('?', 2)[0], (int)response.StatusCode);
+                return null;
+            }
+
+            using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+            return document.RootElement.Clone();
         }
-        using var doc=JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        return doc.RootElement.TryGetProperty("results",out var results)&&results.ValueKind==JsonValueKind.Array
-            ? results.EnumerateArray().Select(x=>x.Clone()).ToList() : new();
-    }
-    private async Task<List<JsonElement>> SearchAsync(string term,string entity,int limit)
-    {
-        try { return await RequestResultsAsync($"{SearchEndpoint}?term={Uri.EscapeDataString(term)}&entity={entity}&limit={Math.Clamp(limit,1,200)}&country={Country}"); }
-        catch(Exception ex){_logger.LogWarning(ex,"iTunes catalog search failed for {Entity}",entity);return new();}
-    }
-    private async Task<List<JsonElement>> LookupAsync(string id,string? entity=null)
-    {
-        try { var suffix=entity is null?"":$"&entity={entity}"; return await RequestResultsAsync($"{LookupEndpoint}?id={Uri.EscapeDataString(id)}{suffix}&country={Country}"); }
-        catch(Exception ex){_logger.LogWarning(ex,"iTunes lookup failed for {Id}",id);return new();}
-    }
-    private static string? Str(JsonElement e,string name)=>e.ValueKind==JsonValueKind.Object&&e.TryGetProperty(name,out var p)&&p.ValueKind==JsonValueKind.String?p.GetString():null;
-    private static int? Int(JsonElement e,string name)=>e.ValueKind==JsonValueKind.Object&&e.TryGetProperty(name,out var p)&&p.TryGetInt32(out var value)?value:null;
-    private static string? Art(JsonElement e,string field,int size)
-    {
-        var url=Str(e,field); return url is null?null:Regex.Replace(url,@"/\d+x\d+bb\.",$"/{size}x{size}bb.",RegexOptions.IgnoreCase);
-    }
-    private static bool? Explicit(JsonElement e,string field)=>Str(e,field) is string rating?rating.Equals("explicit",StringComparison.OrdinalIgnoreCase):null;
-    private bool Allowed(bool? explicitContent)=>_subsonic.ExplicitFilter switch
-    {ExplicitFilter.ExplicitOnly=>explicitContent!=false,ExplicitFilter.CleanOnly=>explicitContent!=true,_=>true};
-    private static int? Year(JsonElement e)=>DateTime.TryParse(Str(e,"releaseDate"),CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out var date)?date.Year:null;
-
-    private static Song ParseSong(JsonElement e)
-    {
-        var trackId=Int(e,"trackId")?.ToString(CultureInfo.InvariantCulture);
-        var artistId=Int(e,"artistId")?.ToString(CultureInfo.InvariantCulture);
-        var collectionId=Int(e,"collectionId")?.ToString(CultureInfo.InvariantCulture);
-        return new Song { Title=Str(e,"trackName")??Str(e,"trackCensoredName")??"Unknown", Artist=Str(e,"artistName")??"Unknown Artist",
-            ArtistId=artistId is null?null:$"ext-{Provider}-artist-{artistId}", Album=Str(e,"collectionName")??"Unknown Album",
-            AlbumId=collectionId is null?null:$"ext-{Provider}-album-{collectionId}", Duration=Int(e,"trackTimeMillis") is int ms?ms/1000:null,
-            Track=Int(e,"trackNumber"),DiscNumber=Int(e,"discNumber"),TotalTracks=Int(e,"trackCount"),Year=Year(e),ReleaseDate=Str(e,"releaseDate"),
-            Genre=Str(e,"primaryGenreName"),Isrc=Str(e,"isrc"),IsExplicit=Explicit(e,"trackExplicitness"),
-            CoverArtUrl=Art(e,"artworkUrl100",600),CoverArtUrlLarge=Art(e,"artworkUrl100",1200),
-            ExternalProvider=Provider,ExternalId=trackId,IsLocal=false };
-    }
-    private static Album ParseAlbum(JsonElement e)
-    {
-        var id=Int(e,"collectionId")?.ToString(CultureInfo.InvariantCulture);
-        return new Album { Id=id is null?string.Empty:$"ext-{Provider}-album-{id}",ExternalProvider=Provider,ExternalId=id,
-            Title=Str(e,"collectionName")??Str(e,"collectionCensoredName")??"Unknown",Artist=Str(e,"artistName")??"Unknown Artist",
-            ArtistId=Int(e,"artistId") is int artistId?$"ext-{Provider}-artist-{artistId}":null,
-            SongCount=Int(e,"trackCount"),Year=Year(e),IsExplicit=Explicit(e,"collectionExplicitness"),
-            CoverArtUrl=Art(e,"artworkUrl100",600),CoverArtUrlLarge=Art(e,"artworkUrl100",1200),Genre=Str(e,"primaryGenreName"),IsLocal=false };
-    }
-    private static Artist ParseArtist(JsonElement e)
-    {
-        var id=Int(e,"artistId")?.ToString(CultureInfo.InvariantCulture);
-        return new Artist { Id=id is null?string.Empty:$"ext-{Provider}-artist-{id}",ExternalProvider=Provider,ExternalId=id,
-            Name=Str(e,"artistName")??"Unknown Artist",IsLocal=false };
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            _logger.LogWarning(ex, "AMDL catalog request {Path} failed", path.Split('?', 2)[0]);
+            return null;
+        }
     }
 
-    public async Task<List<Song>> SearchSongsAsync(string query,int limit=20)=>
-        (await SearchAsync(query,"song",limit)).Where(x=>Str(x,"wrapperType")=="track").Select(ParseSong).Where(x=>Allowed(x.IsExplicit)).ToList();
-    public async Task<List<Album>> SearchAlbumsAsync(string query,int limit=20)=>
-        (await SearchAsync(query,"album",limit)).Where(x=>Str(x,"wrapperType")=="collection").Select(ParseAlbum).Where(x=>Allowed(x.IsExplicit)).ToList();
-    public async Task<List<Artist>> SearchArtistsAsync(string query,int limit=20)=>
-        (await SearchAsync(query,"musicArtist",limit)).Where(x=>Str(x,"wrapperType")=="artist").Select(ParseArtist).ToList();
-    public async Task<SearchResult> SearchAllAsync(string query,int songLimit=20,int albumLimit=20,int artistLimit=20)
-    { var songs=SearchSongsAsync(query,songLimit);var albums=SearchAlbumsAsync(query,albumLimit);var artists=SearchArtistsAsync(query,artistLimit);await Task.WhenAll(songs,albums,artists);return new(){Songs=await songs,Albums=await albums,Artists=await artists}; }
-
-    public async Task<Song?> GetSongAsync(string externalProvider,string externalId)
-    { if(!externalProvider.Equals(Provider,StringComparison.OrdinalIgnoreCase))return null;var results=await LookupAsync(externalId);var track=results.FirstOrDefault(x=>Str(x,"wrapperType")=="track");return track.ValueKind==JsonValueKind.Object?ParseSong(track):null; }
-    public async Task<Album?> GetAlbumAsync(string externalProvider,string externalId)
+    private async Task<JsonElement?> LookupAsync(string type, string id)
     {
-        if(!externalProvider.Equals(Provider,StringComparison.OrdinalIgnoreCase))return null;
-        var results=await LookupAsync(externalId,"song");var record=results.FirstOrDefault(x=>Str(x,"wrapperType")=="collection");
-        if(record.ValueKind!=JsonValueKind.Object)return null;
-        var album=ParseAlbum(record);album.Songs=results.Where(x=>Str(x,"wrapperType")=="track").Select(ParseSong).Where(x=>Allowed(x.IsExplicit)).ToList();return album;
+        var url = $"https://music.apple.com/{Uri.EscapeDataString(Storefront)}/{type}/{Uri.EscapeDataString(id)}";
+        try
+        {
+            using var response = await _client.PostAsJsonAsync("lookup", new { url });
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("AMDL catalog lookup failed ({StatusCode})", (int)response.StatusCode);
+                return null;
+            }
+
+            using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+            return document.RootElement.Clone();
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            _logger.LogWarning(ex, "AMDL catalog lookup failed for {Type}", type);
+            return null;
+        }
     }
-    public async Task<Artist?> GetArtistAsync(string externalProvider,string externalId)
-    { if(!externalProvider.Equals(Provider,StringComparison.OrdinalIgnoreCase))return null;var results=await LookupAsync(externalId);var item=results.FirstOrDefault(x=>Str(x,"wrapperType")=="artist");return item.ValueKind==JsonValueKind.Object?ParseArtist(item):null; }
-    public async Task<List<Album>> GetArtistAlbumsAsync(string externalProvider,string externalId)
-    { if(!externalProvider.Equals(Provider,StringComparison.OrdinalIgnoreCase))return new();return (await LookupAsync(externalId,"album")).Where(x=>Str(x,"wrapperType")=="collection").Select(ParseAlbum).Where(x=>Allowed(x.IsExplicit)).ToList(); }
-    public Task<List<ExternalPlaylist>> SearchPlaylistsAsync(string query,int limit=20)=>Task.FromResult(new List<ExternalPlaylist>());
-    public Task<ExternalPlaylist?> GetPlaylistAsync(string externalProvider,string externalId)=>Task.FromResult<ExternalPlaylist?>(null);
-    public Task<List<Song>> GetPlaylistTracksAsync(string externalProvider,string externalId)=>Task.FromResult(new List<Song>());
+
+    private async Task<JsonElement?> SearchAsync(string term, string types, int limit)
+    {
+        if (string.IsNullOrWhiteSpace(term)) return null;
+        var path = $"search?term={Uri.EscapeDataString(term)}&types={Uri.EscapeDataString(types)}" +
+                   $"&storefront={Uri.EscapeDataString(Storefront)}&limit={Math.Clamp(limit, 1, 50)}";
+        return await GetAsync(path);
+    }
+
+    private static JsonElement Property(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value)
+            ? value
+            : default;
+
+    private static string? String(JsonElement element, string name)
+    {
+        var value = Property(element, name);
+        return value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    }
+
+    private static int? Integer(JsonElement element, string name)
+    {
+        var value = Property(element, name);
+        return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var result) ? result : null;
+    }
+
+    private static bool? Explicit(JsonElement element)
+    {
+        var rating = String(element, "content_rating");
+        return rating?.ToLowerInvariant() switch
+        {
+            "explicit" => true,
+            "clean" => false,
+            _ => null
+        };
+    }
+
+    private bool Allowed(bool? explicitContent) => _subsonic.ExplicitFilter switch
+    {
+        ExplicitFilter.ExplicitOnly => explicitContent != false,
+        ExplicitFilter.CleanOnly => explicitContent != true,
+        _ => true
+    };
+
+    private static int? Year(string? releaseDate) =>
+        DateTime.TryParse(releaseDate, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var date)
+            ? date.Year
+            : null;
+
+    private static string? Artwork(JsonElement element, int size)
+    {
+        var url = String(element, "artwork_url");
+        if (url is null) return null;
+        url = url.Replace("{w}x{h}", $"{size}x{size}", StringComparison.OrdinalIgnoreCase)
+            .Replace("{f}", "jpg", StringComparison.OrdinalIgnoreCase);
+        return Regex.Replace(url, @"/\d+x\d+bb\.", $"/{size}x{size}bb.", RegexOptions.IgnoreCase);
+    }
+
+    private static string? ArtistIdFromUrl(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+        var lastPart = uri.AbsolutePath.TrimEnd('/').Split('/').LastOrDefault();
+        return lastPart is not null && lastPart.All(char.IsDigit) ? $"ext-{Provider}-artist-{lastPart}" : null;
+    }
+
+    private static JsonElement Items(JsonElement response, string group)
+    {
+        var groupValue = Property(response, group);
+        return Property(groupValue, "items");
+    }
+
+    private static Song ParseSong(JsonElement element, string? albumId = null, string? albumName = null,
+        string? albumArtist = null, int? track = null, int? disc = null, int? totalTracks = null,
+        JsonElement? albumArtwork = null)
+    {
+        var id = String(element, "id") ?? string.Empty;
+        var artist = String(element, "artist_name") ?? albumArtist ?? "Unknown Artist";
+        var cover = Artwork(element, 600) ?? (albumArtwork is { } artwork ? Artwork(artwork, 600) : null);
+        var coverLarge = Artwork(element, 1200) ?? (albumArtwork is { } largeArtwork ? Artwork(largeArtwork, 1200) : null);
+        return new Song
+        {
+            Title = String(element, "name") ?? String(element, "title") ?? "Unknown",
+            Artist = artist,
+            ArtistId = ArtistIdFromUrl(String(element, "artist_url")),
+            Album = String(element, "album_name") ?? albumName ?? "Unknown Album",
+            AlbumId = albumId is null ? null : $"ext-{Provider}-album-{albumId}",
+            Duration = Integer(element, "duration_ms") is int milliseconds ? milliseconds / 1000 : null,
+            Track = track,
+            DiscNumber = disc,
+            TotalTracks = totalTracks,
+            Year = Year(String(element, "release_date")),
+            ReleaseDate = String(element, "release_date"),
+            Genre = String(element, "genre"),
+            IsExplicit = Explicit(element),
+            CoverArtUrl = cover,
+            CoverArtUrlLarge = coverLarge,
+            ExternalProvider = Provider,
+            ExternalId = id,
+            IsLocal = false
+        };
+    }
+
+    private static Album ParseSearchAlbum(JsonElement element)
+    {
+        var id = String(element, "id") ?? string.Empty;
+        return new Album
+        {
+            Id = $"ext-{Provider}-album-{id}",
+            ExternalProvider = Provider,
+            ExternalId = id,
+            Title = String(element, "name") ?? "Unknown Album",
+            Artist = String(element, "artist_name") ?? "Unknown Artist",
+            ArtistId = ArtistIdFromUrl(String(element, "artist_url")),
+            SongCount = Integer(element, "track_count"),
+            Year = Year(String(element, "release_date")),
+            IsExplicit = Explicit(element),
+            CoverArtUrl = Artwork(element, 600),
+            CoverArtUrlLarge = Artwork(element, 1200),
+            Genre = String(element, "genre"),
+            IsLocal = false
+        };
+    }
+
+    private static Artist ParseArtist(JsonElement element)
+    {
+        var id = String(element, "id") ?? string.Empty;
+        return new Artist
+        {
+            Id = $"ext-{Provider}-artist-{id}",
+            ExternalProvider = Provider,
+            ExternalId = id,
+            Name = String(element, "name") ?? String(element, "title") ?? "Unknown Artist",
+            ImageUrl = Artwork(element, 600),
+            IsLocal = false
+        };
+    }
+
+    private static Album ParseAlbumDetails(JsonElement element)
+    {
+        var id = String(element, "id") ?? string.Empty;
+        var artist = String(element, "artist_name") ?? "Unknown Artist";
+        var tracks = Property(element, "tracks");
+        var album = new Album
+        {
+            Id = $"ext-{Provider}-album-{id}",
+            ExternalProvider = Provider,
+            ExternalId = id,
+            Title = String(element, "title") ?? "Unknown Album",
+            Artist = artist,
+            ArtistId = ArtistIdFromUrl(String(element, "artist_url")),
+            SongCount = Integer(element, "track_count"),
+            Year = Year(String(element, "release_date")),
+            IsExplicit = Explicit(element),
+            CoverArtUrl = Artwork(element, 600),
+            CoverArtUrlLarge = Artwork(element, 1200),
+            Genre = String(element, "genre"),
+            IsLocal = false
+        };
+
+        if (tracks.ValueKind == JsonValueKind.Array)
+        {
+            album.Songs = tracks.EnumerateArray()
+                .Select(track => ParseSong(track, id, album.Title, artist,
+                    Integer(track, "track_number"), Integer(track, "disc_number"), album.SongCount, element))
+                .ToList();
+        }
+        return album;
+    }
+
+    private static ExternalPlaylist ParsePlaylist(JsonElement element)
+    {
+        var id = String(element, "id") ?? string.Empty;
+        return new ExternalPlaylist
+        {
+            Id = $"pl-{Provider}-{id}",
+            Name = String(element, "title") ?? String(element, "name") ?? "Unknown Playlist",
+            CuratorName = String(element, "artist_name"),
+            Provider = Provider,
+            ExternalId = id,
+            TrackCount = Integer(element, "track_count") ?? 0,
+            CoverUrl = Artwork(element, 600)
+        };
+    }
+
+    public async Task<List<Song>> SearchSongsAsync(string query, int limit = 20)
+    {
+        var response = await SearchAsync(query, "songs", limit);
+        var items = response is { } root ? Items(root, "songs") : default;
+        return items.ValueKind == JsonValueKind.Array
+            ? items.EnumerateArray().Select(item => ParseSong(item)).Where(song => Allowed(song.IsExplicit)).ToList()
+            : new List<Song>();
+    }
+
+    public async Task<List<Album>> SearchAlbumsAsync(string query, int limit = 20)
+    {
+        var response = await SearchAsync(query, "albums", limit);
+        var items = response is { } root ? Items(root, "albums") : default;
+        return items.ValueKind == JsonValueKind.Array
+            ? items.EnumerateArray().Select(ParseSearchAlbum).Where(album => Allowed(album.IsExplicit)).ToList()
+            : new List<Album>();
+    }
+
+    public async Task<List<Artist>> SearchArtistsAsync(string query, int limit = 20)
+    {
+        var response = await SearchAsync(query, "artists", limit);
+        var items = response is { } root ? Items(root, "artists") : default;
+        return items.ValueKind == JsonValueKind.Array
+            ? items.EnumerateArray().Select(ParseArtist).ToList()
+            : new List<Artist>();
+    }
+
+    public async Task<SearchResult> SearchAllAsync(string query, int songLimit = 20, int albumLimit = 20, int artistLimit = 20)
+    {
+        var response = await SearchAsync(query, "songs,albums,artists", Math.Max(songLimit, Math.Max(albumLimit, artistLimit)));
+        if (response is not { } root) return new SearchResult();
+
+        var songs = Items(root, "songs");
+        var albums = Items(root, "albums");
+        var artists = Items(root, "artists");
+        return new SearchResult
+        {
+            Songs = songs.ValueKind == JsonValueKind.Array
+                ? songs.EnumerateArray().Take(Math.Clamp(songLimit, 1, 50)).Select(item => ParseSong(item)).Where(song => Allowed(song.IsExplicit)).ToList()
+                : new List<Song>(),
+            Albums = albums.ValueKind == JsonValueKind.Array
+                ? albums.EnumerateArray().Take(Math.Clamp(albumLimit, 1, 50)).Select(ParseSearchAlbum).Where(album => Allowed(album.IsExplicit)).ToList()
+                : new List<Album>(),
+            Artists = artists.ValueKind == JsonValueKind.Array
+                ? artists.EnumerateArray().Take(Math.Clamp(artistLimit, 1, 50)).Select(ParseArtist).ToList()
+                : new List<Artist>()
+        };
+    }
+
+    public async Task<Song?> GetSongAsync(string externalProvider, string externalId)
+    {
+        if (!externalProvider.Equals(Provider, StringComparison.OrdinalIgnoreCase)) return null;
+        var response = await LookupAsync("song", externalId);
+        if (response is not { } root || !string.Equals(String(root, "type"), "song", StringComparison.OrdinalIgnoreCase)) return null;
+        return ParseSong(root);
+    }
+
+    public async Task<Album?> GetAlbumAsync(string externalProvider, string externalId)
+    {
+        if (!externalProvider.Equals(Provider, StringComparison.OrdinalIgnoreCase)) return null;
+        var response = await GetAsync($"albums/{Uri.EscapeDataString(externalId)}?storefront={Uri.EscapeDataString(Storefront)}");
+        if (response is not { } root) return null;
+        var album = ParseAlbumDetails(root);
+        album.Songs = album.Songs.Where(song => Allowed(song.IsExplicit)).ToList();
+        return album;
+    }
+
+    public async Task<Artist?> GetArtistAsync(string externalProvider, string externalId)
+    {
+        if (!externalProvider.Equals(Provider, StringComparison.OrdinalIgnoreCase)) return null;
+        var response = await GetAsync($"artists/{Uri.EscapeDataString(externalId)}/albums?storefront={Uri.EscapeDataString(Storefront)}&limit=1");
+        return response is { } root && Property(root, "artist").ValueKind == JsonValueKind.Object
+            ? ParseArtist(Property(root, "artist"))
+            : null;
+    }
+
+    public async Task<List<Album>> GetArtistAlbumsAsync(string externalProvider, string externalId)
+    {
+        if (!externalProvider.Equals(Provider, StringComparison.OrdinalIgnoreCase)) return new List<Album>();
+        var albums = new List<Album>();
+        var offset = 0;
+        while (true)
+        {
+            var response = await GetAsync($"artists/{Uri.EscapeDataString(externalId)}/albums?storefront={Uri.EscapeDataString(Storefront)}&limit=100&offset={offset}");
+            if (response is not { } root) break;
+            var group = Property(root, "albums");
+            var items = Property(group, "items");
+            if (items.ValueKind == JsonValueKind.Array)
+                albums.AddRange(items.EnumerateArray().Select(ParseSearchAlbum).Where(album => Allowed(album.IsExplicit)));
+            var next = Integer(group, "next_offset");
+            if (next is null || next <= offset) break;
+            offset = next.Value;
+        }
+        return albums;
+    }
+
+    public async Task<List<ExternalPlaylist>> SearchPlaylistsAsync(string query, int limit = 20)
+    {
+        var response = await SearchAsync(query, "playlists", limit);
+        var items = response is { } root ? Items(root, "playlists") : default;
+        return items.ValueKind == JsonValueKind.Array
+            ? items.EnumerateArray().Select(ParsePlaylist).ToList()
+            : new List<ExternalPlaylist>();
+    }
+
+    public async Task<ExternalPlaylist?> GetPlaylistAsync(string externalProvider, string externalId)
+    {
+        if (!externalProvider.Equals(Provider, StringComparison.OrdinalIgnoreCase)) return null;
+        var response = await GetAsync($"playlists/{Uri.EscapeDataString(externalId)}?storefront={Uri.EscapeDataString(Storefront)}");
+        return response is { } root ? ParsePlaylist(root) : null;
+    }
+
+    public async Task<List<Song>> GetPlaylistTracksAsync(string externalProvider, string externalId)
+    {
+        if (!externalProvider.Equals(Provider, StringComparison.OrdinalIgnoreCase)) return new List<Song>();
+        var response = await GetAsync($"playlists/{Uri.EscapeDataString(externalId)}?storefront={Uri.EscapeDataString(Storefront)}");
+        if (response is not { } root) return new List<Song>();
+        var albumName = String(root, "title") ?? "Unknown Playlist";
+        var curator = String(root, "artist_name");
+        var tracks = Property(root, "tracks");
+        return tracks.ValueKind == JsonValueKind.Array
+            ? tracks.EnumerateArray()
+                .Select(track => ParseSong(track, albumName: albumName, albumArtist: curator,
+                    track: Integer(track, "track_number"), disc: Integer(track, "disc_number"),
+                    totalTracks: Integer(root, "track_count"), albumArtwork: root))
+                .Where(song => Allowed(song.IsExplicit)).ToList()
+            : new List<Song>();
+    }
+
+    public Task<Album?> GetAlbumByBarcodeAsync(string barcode) => Task.FromResult<Album?>(null);
 }

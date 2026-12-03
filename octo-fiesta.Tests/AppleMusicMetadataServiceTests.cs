@@ -24,9 +24,9 @@ public class AppleMusicMetadataServiceTests
     }
 
     [Fact]
-    public async Task SearchSongs_MapsPublicITunesResultsWithoutAuthorization()
+    public async Task SearchSongs_MapsAmDLSearchResults()
     {
-        var handler=new StubHandler(_=>Json("""{"resultCount":1,"results":[{"wrapperType":"track","trackId":123,"trackName":"Song","artistName":"Artist","artistId":456,"collectionId":789,"collectionName":"Album","trackTimeMillis":185000,"trackNumber":2,"releaseDate":"2024-01-03T08:00:00Z","trackExplicitness":"notExplicit","artworkUrl100":"https://img/100x100bb.jpg"}]}"""));
+        var handler=new StubHandler(_=>Json("""{"term":"a song","storefront":"us","songs":{"items":[{"id":"123","type":"song","name":"Song","url":"https://music.apple.com/us/song/123","artist_name":"Artist","album_name":"Album","duration_ms":185000,"release_date":"2024-01-03","content_rating":"clean","artwork_url":"https://img/{w}x{h}bb.jpg"}]}}"""));
         var service=Create(handler);
         var songs=await service.SearchSongsAsync("a song");
         Assert.Single(songs);
@@ -36,14 +36,14 @@ public class AppleMusicMetadataServiceTests
         Assert.Equal(185,songs[0].Duration);
         Assert.Equal("https://img/600x600bb.jpg",songs[0].CoverArtUrl);
         Assert.Null(handler.Authorization);
-        Assert.StartsWith("https://itunes.apple.com/search?",handler.RequestUri);
+        Assert.StartsWith("http://amdl.test/api/v1/search?",handler.RequestUri);
         Assert.Contains("term=a%20song",handler.RequestUri);
     }
 
     [Fact]
     public async Task SearchSongs_CleanOnlyFiltersExplicitTracks()
     {
-        var handler=new StubHandler(_=>Json("""{"resultCount":2,"results":[{"wrapperType":"track","trackId":1,"trackName":"Explicit","artistName":"A","collectionName":"B","trackExplicitness":"explicit"},{"wrapperType":"track","trackId":2,"trackName":"Clean","artistName":"A","collectionName":"B","trackExplicitness":"notExplicit"}]}"""));
+        var handler=new StubHandler(_=>Json("""{"term":"x","storefront":"us","songs":{"items":[{"id":"1","type":"song","name":"Explicit","artist_name":"A","album_name":"B","content_rating":"explicit"},{"id":"2","type":"song","name":"Clean","artist_name":"A","album_name":"B","content_rating":"clean"}]}}"""));
         var service=Create(handler,ExplicitFilter.CleanOnly);
         var songs=await service.SearchSongsAsync("x");
         Assert.Single(songs);
@@ -53,7 +53,7 @@ public class AppleMusicMetadataServiceTests
     private static AppleMusicMetadataService Create(StubHandler handler,ExplicitFilter filter=ExplicitFilter.All)
     {
         var factory=new StubFactory(handler);
-        return new AppleMusicMetadataService(factory,Options.Create(new AppleMusicSettings { Storefront="us" }),
+        return new AppleMusicMetadataService(factory,Options.Create(new AppleMusicSettings { Storefront="us", DownloaderUrl="http://amdl.test/api/v1/" }),
             Options.Create(new SubsonicSettings { ExplicitFilter=filter }),NullLogger<AppleMusicMetadataService>.Instance);
     }
     private static HttpResponseMessage Json(string body)=>new(HttpStatusCode.OK){Content=new StringContent(body,Encoding.UTF8,"application/json")};
