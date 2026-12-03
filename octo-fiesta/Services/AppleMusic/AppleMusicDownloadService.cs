@@ -56,7 +56,18 @@ public sealed class AppleMusicDownloadService : BaseDownloadService
         using var submit=await _backend.PostAsJsonAsync("downloads",new { urls=new[]{link} },cancellationToken);
         submit.EnsureSuccessStatusCode();
         using var submitted=JsonDocument.Parse(await submit.Content.ReadAsStringAsync(cancellationToken));
-        var jobId=submitted.RootElement.GetProperty("results").EnumerateArray().Select(x=>x.TryGetProperty("job",out var j)?j.GetProperty("id").GetString():null).FirstOrDefault(x=>!string.IsNullOrWhiteSpace(x));
+        var result=submitted.RootElement.GetProperty("results").EnumerateArray().FirstOrDefault();
+        var resultStatus=result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("status",out var rs)?rs.GetString():null;
+        var resource=result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("resource",out var resourceNode)?resourceNode:default;
+        var resourceKind=resource.ValueKind==JsonValueKind.Object&&resource.TryGetProperty("kind",out var kindNode)?kindNode.GetString():null;
+        var resourceId=resource.ValueKind==JsonValueKind.Object&&resource.TryGetProperty("id",out var resourceIdNode)?resourceIdNode.GetString():null;
+        var jobId=result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("job",out var jobNode)&&jobNode.ValueKind==JsonValueKind.Object&&jobNode.TryGetProperty("id",out var submittedJobId)
+            ?submittedJobId.GetString():null;
+        if(string.IsNullOrWhiteSpace(jobId)&&resultStatus=="already_downloaded")
+        {
+            var existingPath=await GetCompletedLibraryTrackPathAsync(resourceKind,resourceId,trackId,cancellationToken);
+            return OpenCompletedFile(existingPath);
+        }
         var deadline=DateTimeOffset.UtcNow.AddMinutes(Math.Clamp(_settings.JobTimeoutMinutes,1,180));
         while(DateTimeOffset.UtcNow<deadline)
         {
@@ -82,13 +93,96 @@ public sealed class AppleMusicDownloadService : BaseDownloadService
                 var items=doc.RootElement.GetProperty("items");
                 var item=items.EnumerateArray().FirstOrDefault(x=>x.TryGetProperty("adam_id",out var id)&&id.ToString()==trackId);
                 var path=item.ValueKind==JsonValueKind.Object&&item.TryGetProperty("output_path",out var op)?op.GetString():null;
-                if(string.IsNullOrWhiteSpace(path)||!File.Exists(path)) throw new FileNotFoundException("AMDL completed the job but its output path is not visible to Octo-Fiesta. Mount the backend download directory into this server.",path);
-                var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,81920,FileOptions.Asynchronous|FileOptions.SequentialScan);
-                var extension=Path.GetExtension(path).ToLowerInvariant();
-                return new DownloadResult(stream,string.IsNullOrEmpty(extension)?".m4a":extension,null);
+                if(string.IsNullOrWhiteSpace(path)&&!string.IsNullOrWhiteSpace(resourceKind)&&!string.IsNullOrWhiteSpace(resourceId))
+                    path=await GetCompletedLibraryTrackPathAsync(resourceKind,resourceId,trackId,cancellationToken);
+                var visiblePath=string.IsNullOrWhiteSpace(path)?null:ResolveVisibleOutputPath(path);
+                if(visiblePath is null)
+                    throw new FileNotFoundException($"AMDL completed the job, but Octo-Fiesta cannot see the output. Mount the same host download directory at '{_settings.DownloaderOutputPath}' in AMDL and at '{DownloadPath}' in Octo-Fiesta.",path);
+                var stream=new FileStream(visiblePath,FileMode.Open,FileAccess.Read,FileShare.Read,81920,FileOptions.Asynchronous|FileOptions.SequentialScan);
+                var extension=Path.GetExtension(visiblePath).ToLowerInvariant();
+                // AMDL has already finished and tagged this file. Register its visible library
+                // path directly so Octo-Fiesta doesn't create a duplicate copy alongside it.
+                return new DownloadResult(stream,string.IsNullOrEmpty(extension)?".m4a":extension,null)
+                {
+                    ExistingFilePath = visiblePath
+                };
             }
             await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(_settings.PollIntervalSeconds,1,30)),cancellationToken);
         }
         throw new TimeoutException("Timed out waiting for the AMDL Apple Music download job.");
+    }
+
+    private async Task<string> GetCompletedLibraryTrackPathAsync(string? resourceKind,string? resourceId,string trackId,CancellationToken cancellationToken)
+    {
+        if(string.IsNullOrWhiteSpace(resourceKind)||string.IsNullOrWhiteSpace(resourceId))
+            throw new InvalidOperationException("AMDL says the track is already downloaded but did not identify its library record.");
+
+        var pluralKind=resourceKind switch
+        {
+            "album"=>"albums",
+            "playlist"=>"playlists",
+            _=>throw new InvalidOperationException($"AMDL returned unsupported library resource kind '{resourceKind}'.")
+        };
+        using var response=await _backend.GetAsync($"library/{pluralKind}/{Uri.EscapeDataString(resourceId)}",cancellationToken);
+        response.EnsureSuccessStatusCode();
+        using var record=JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        if(!record.RootElement.TryGetProperty("tracks",out var tracks)||tracks.ValueKind!=JsonValueKind.Array)
+            throw new InvalidDataException("AMDL library record did not contain tracks.");
+        var completedPath=FindCompletedTrackPath(tracks,trackId);
+        if(completedPath is not null) return completedPath;
+        throw new FileNotFoundException($"AMDL marked Apple Music track {trackId} as already downloaded, but its library record has no completed main audio file.");
+    }
+
+    internal static string? FindCompletedTrackPath(JsonElement tracks,string trackId)
+    {
+        if(tracks.ValueKind!=JsonValueKind.Array) return null;
+        foreach(var track in tracks.EnumerateArray())
+        {
+            if(!track.TryGetProperty("song_id",out var songId)||songId.GetString()!=trackId||
+               !track.TryGetProperty("files",out var files)||files.ValueKind!=JsonValueKind.Array) continue;
+            foreach(var file in files.EnumerateArray())
+            {
+                if(file.TryGetProperty("slot",out var slot)&&slot.GetString()=="main"&&
+                   file.TryGetProperty("audio_state",out var state)&&state.GetString()=="done"&&
+                   file.TryGetProperty("path",out var path)&&!string.IsNullOrWhiteSpace(path.GetString()))
+                    return path.GetString();
+            }
+        }
+        return null;
+    }
+
+    private DownloadResult OpenCompletedFile(string path)
+    {
+        var visiblePath=ResolveVisibleOutputPath(path);
+        if(visiblePath is null)
+            throw new FileNotFoundException($"AMDL reports the completed track at '{path}', but Octo-Fiesta cannot see it. Both containers need the same host music directory mounted at their configured download roots.",path);
+        var stream=new FileStream(visiblePath,FileMode.Open,FileAccess.Read,FileShare.Read,81920,FileOptions.Asynchronous|FileOptions.SequentialScan);
+        var extension=Path.GetExtension(visiblePath).ToLowerInvariant();
+        return new DownloadResult(stream,string.IsNullOrEmpty(extension)?".m4a":extension,null) { ExistingFilePath=visiblePath };
+    }
+
+    private string? ResolveVisibleOutputPath(string amdlPath)
+    {
+        try
+        {
+            var fullBackendPath=Path.GetFullPath(amdlPath);
+            if(File.Exists(fullBackendPath)) return fullBackendPath;
+
+            var backendRoot=Path.GetFullPath(_settings.DownloaderOutputPath);
+            var relative=Path.GetRelativePath(backendRoot,fullBackendPath);
+            if(relative=="."||relative==".."||relative.StartsWith(".."+Path.DirectorySeparatorChar,StringComparison.Ordinal)||Path.IsPathRooted(relative))
+                return null;
+
+            var octoRoot=Path.GetFullPath(DownloadPath);
+            var mappedPath=Path.GetFullPath(Path.Combine(octoRoot,relative));
+            var rootPrefix=octoRoot.EndsWith(Path.DirectorySeparatorChar)?octoRoot:octoRoot+Path.DirectorySeparatorChar;
+            if(!mappedPath.StartsWith(rootPrefix,StringComparison.Ordinal)) return null;
+            return File.Exists(mappedPath)?mappedPath:null;
+        }
+        catch(Exception ex) when(ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            Logger.LogWarning(ex,"Could not map AMDL output path into Octo-Fiesta's download mount");
+            return null;
+        }
     }
 }

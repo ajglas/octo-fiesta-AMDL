@@ -530,6 +530,13 @@ public abstract class BaseDownloadService : IDownloadService, IDisposable
     public record DownloadResult(Stream DownloadStream, string Extension, string? DownloadedQuality, double? Mp4DurationSeconds = null)
     {
         /// <summary>
+        /// A completed file already present in the library mount. When set, the provider has
+        /// supplied its final tagged file and the common pipeline adopts it instead of copying
+        /// and tagging a second copy.
+        /// </summary>
+        public string? ExistingFilePath { get; init; }
+
+        /// <summary>
         /// Exact size of <see cref="DownloadStream"/> when the provider announces it. Set only when
         /// the stream yields exactly that many bytes; it lets playback start before the download ends.
         /// </summary>
@@ -827,8 +834,18 @@ public abstract class BaseDownloadService : IDownloadService, IDisposable
             string localPath;
             await using (downloadResult.DownloadStream)
             {
-                localPath = await SaveDownloadStreamToFileAsync(downloadResult, song, isCache, cancellationToken,
-                    SubsonicSettings.StreamWhileDownloading ? download.SetReadable : null);
+                if (!string.IsNullOrWhiteSpace(downloadResult.ExistingFilePath))
+                {
+                    localPath = Path.GetFullPath(downloadResult.ExistingFilePath);
+                    if (!IOFile.Exists(localPath))
+                        throw new FileNotFoundException("The provider's completed file is no longer available.", localPath);
+                    Logger.LogInformation("Adopting completed provider file: {Path}", localPath);
+                }
+                else
+                {
+                    localPath = await SaveDownloadStreamToFileAsync(downloadResult, song, isCache, cancellationToken,
+                        SubsonicSettings.StreamWhileDownloading ? download.SetReadable : null);
+                }
             }
             song.LocalPath = localPath;
 

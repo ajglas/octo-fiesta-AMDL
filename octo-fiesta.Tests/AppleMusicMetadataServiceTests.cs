@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using octo_fiesta.Models.Settings;
@@ -21,6 +22,25 @@ public class AppleMusicMetadataServiceTests
     {
         var url=AppleMusicDownloadService.BuildTrackUrl("us","1547349852",null,null);
         Assert.Equal("https://music.apple.com/us/song/1547349852",url);
+    }
+
+    [Fact]
+    public void FindCompletedTrackPath_FindsRequestedDoneMainFile()
+    {
+        using var json=JsonDocument.Parse("""[{"song_id":"123","files":[{"slot":"main","audio_state":"done","path":"/app/data/downloads/track.m4a"}]}]""");
+        Assert.Equal("/app/data/downloads/track.m4a",AppleMusicDownloadService.FindCompletedTrackPath(json.RootElement,"123"));
+    }
+
+    [Fact]
+    public void FindCompletedTrackPath_IgnoresPendingFilesAndOtherTracks()
+    {
+        using var json=JsonDocument.Parse("""
+        [
+          {"song_id":"123","files":[{"slot":"main","audio_state":"running","path":"/pending.m4a"}]},
+          {"song_id":"456","files":[{"slot":"main","audio_state":"done","path":"/other.m4a"}]}
+        ]
+        """);
+        Assert.Null(AppleMusicDownloadService.FindCompletedTrackPath(json.RootElement,"123"));
     }
 
     [Fact]
