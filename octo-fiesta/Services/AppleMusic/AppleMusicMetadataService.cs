@@ -18,20 +18,28 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
 {
     private const string Provider = "applemusic";
     private readonly HttpClient _client;
+    private readonly HttpClient _itunesClient;
     private readonly AppleMusicSettings _settings;
     private readonly SubsonicSettings _subsonic;
     private readonly ILogger<AppleMusicMetadataService> _logger;
     private readonly ConcurrentDictionary<string, string> _albumIdsByNameAndArtist = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CatalogCacheEntry> _catalogCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<JsonElement?>>> _inFlightCatalogRequests = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, CatalogCacheEntry> _itunesCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<JsonElement?>>> _inFlightItunesRequests = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _catalogRequestGate = new(1, 1);
+    private readonly SemaphoreSlim _itunesRequestGate = new(1, 1);
     private readonly object _catalogCircuitLock = new();
     private DateTimeOffset _catalogPausedUntil = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastItunesRequestAt = DateTimeOffset.MinValue;
     private int _catalogFailureStreak;
     private static readonly TimeSpan CatalogCacheDuration = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CatalogFailureCacheDuration = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan CatalogInitialBackoff = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan CatalogMaximumBackoff = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan ItunesCacheDuration = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan ItunesFailureCacheDuration = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan ItunesMinimumRequestInterval = TimeSpan.FromSeconds(4);
     private const int MaxCatalogCacheEntries = 512;
 
     private sealed record CatalogCacheEntry(JsonElement? Value, DateTimeOffset ExpiresAt);
@@ -49,6 +57,9 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
         var baseUrl = _settings.DownloaderUrl.TrimEnd('/') + "/";
         _client.BaseAddress = new Uri(baseUrl, UriKind.Absolute);
         _client.Timeout = TimeSpan.FromSeconds(20);
+        _itunesClient = factory.CreateClient();
+        _itunesClient.BaseAddress = new Uri("https://itunes.apple.com/", UriKind.Absolute);
+        _itunesClient.Timeout = TimeSpan.FromSeconds(15);
     }
 
     private string Storefront => string.IsNullOrWhiteSpace(_settings.Storefront)
@@ -161,22 +172,34 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
     private async Task<JsonElement?> LookupAsync(string type, string id)
     {
         var url = $"https://music.apple.com/{Uri.EscapeDataString(Storefront)}/{type}/{Uri.EscapeDataString(id)}";
+        if (IsCatalogPaused()) return await LookupItunesAsync(type, id);
+
+        await _catalogRequestGate.WaitAsync();
         try
         {
+            if (IsCatalogPaused()) return await LookupItunesAsync(type, id);
+
             using var response = await _client.PostAsJsonAsync("lookup", new { url });
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning("AMDL catalog lookup failed ({StatusCode})", (int)response.StatusCode);
-                return null;
+                if (IsCatalogThrottleOrUpstreamFailure(response.StatusCode)) OpenCatalogCircuit();
+                return await LookupItunesAsync(type, id);
             }
 
             using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+            CloseCatalogCircuit();
             return document.RootElement.Clone();
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
         {
             _logger.LogWarning(ex, "AMDL catalog lookup failed for {Type}", type);
-            return null;
+            OpenCatalogCircuit();
+            return await LookupItunesAsync(type, id);
+        }
+        finally
+        {
+            _catalogRequestGate.Release();
         }
     }
 
@@ -185,7 +208,234 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
         if (string.IsNullOrWhiteSpace(term)) return null;
         var path = $"search?term={Uri.EscapeDataString(term)}&types={Uri.EscapeDataString(types)}" +
                    $"&storefront={Uri.EscapeDataString(Storefront)}&limit={Math.Clamp(limit, 1, 50)}";
-        return await GetAsync(path);
+        return await GetAsync(path) ?? await SearchItunesAsync(term, types, limit);
+    }
+
+    private async Task<JsonElement?> GetItunesAsync(string path)
+    {
+        if (_itunesCache.TryGetValue(path, out var cached))
+        {
+            if (cached.ExpiresAt > DateTimeOffset.UtcNow) return cached.Value;
+            _itunesCache.TryRemove(new KeyValuePair<string, CatalogCacheEntry>(path, cached));
+        }
+
+        var request = _inFlightItunesRequests.GetOrAdd(path,
+            key => new Lazy<Task<JsonElement?>>(() => FetchItunesAsync(key)));
+        try
+        {
+            return await request.Value;
+        }
+        finally
+        {
+            _inFlightItunesRequests.TryRemove(new KeyValuePair<string, Lazy<Task<JsonElement?>>>(path, request));
+        }
+    }
+
+    private async Task<JsonElement?> FetchItunesAsync(string path)
+    {
+        await _itunesRequestGate.WaitAsync();
+        try
+        {
+            var wait = _lastItunesRequestAt + ItunesMinimumRequestInterval - DateTimeOffset.UtcNow;
+            if (wait > TimeSpan.Zero) await Task.Delay(wait);
+            _lastItunesRequestAt = DateTimeOffset.UtcNow;
+
+            using var response = await _itunesClient.GetAsync(path);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("iTunes metadata fallback failed ({StatusCode})", (int)response.StatusCode);
+                CacheItunesResponse(path, null, ItunesFailureCacheDuration);
+                return null;
+            }
+
+            using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+            var result = document.RootElement.Clone();
+            CacheItunesResponse(path, result, ItunesCacheDuration);
+            return result;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            _logger.LogWarning(ex, "iTunes metadata fallback request failed");
+            CacheItunesResponse(path, null, ItunesFailureCacheDuration);
+            return null;
+        }
+        finally
+        {
+            _itunesRequestGate.Release();
+        }
+    }
+
+    private void CacheItunesResponse(string path, JsonElement? value, TimeSpan duration)
+    {
+        _itunesCache[path] = new CatalogCacheEntry(value, DateTimeOffset.UtcNow.Add(duration));
+        if (_itunesCache.Count <= MaxCatalogCacheEntries) return;
+
+        var now = DateTimeOffset.UtcNow;
+        foreach (var entry in _itunesCache)
+            if (entry.Value.ExpiresAt <= now) _itunesCache.TryRemove(entry);
+        foreach (var entry in _itunesCache.Take(Math.Max(0, _itunesCache.Count - MaxCatalogCacheEntries)))
+            _itunesCache.TryRemove(entry);
+    }
+
+    private async Task<JsonElement?> SearchItunesAsync(string term, string types, int limit)
+    {
+        var requested = types.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Select(type => type.ToLowerInvariant())
+            .Distinct()
+            .ToList();
+        var songs = new List<Dictionary<string, object?>>();
+        var albums = new List<Dictionary<string, object?>>();
+        var artists = new List<Dictionary<string, object?>>();
+
+        // A song result includes its collectionId, so SearchSongsAsync can resolve
+        // the album without spending a second request on an album search.
+        if (requested.Contains("songs") || requested.Contains("song"))
+        {
+            var root = await GetItunesAsync(BuildItunesSearchPath(term, "song", limit));
+            songs.AddRange(ItunesResults(root).Select(MapItunesSong));
+        }
+        var wantsSongs = requested.Contains("songs") || requested.Contains("song");
+        if ((requested.Contains("albums") || requested.Contains("album")) &&
+            (!wantsSongs || requested.Contains("artists") || requested.Contains("artist")))
+        {
+            var root = await GetItunesAsync(BuildItunesSearchPath(term, "album", limit));
+            albums.AddRange(ItunesResults(root).Select(MapItunesAlbum));
+        }
+        if (requested.Contains("artists") || requested.Contains("artist"))
+        {
+            var root = await GetItunesAsync(BuildItunesSearchPath(term, "musicArtist", limit));
+            artists.AddRange(ItunesResults(root).Select(MapItunesArtist));
+        }
+
+        return JsonSerializer.SerializeToElement(new
+        {
+            songs = new { items = songs },
+            albums = new { items = albums },
+            artists = new { items = artists }
+        });
+    }
+
+    private string BuildItunesSearchPath(string term, string entity, int limit) =>
+        $"search?term={Uri.EscapeDataString(term)}&media=music&entity={Uri.EscapeDataString(entity)}" +
+        $"&country={Uri.EscapeDataString(Storefront)}&limit={Math.Clamp(limit, 1, 50)}";
+
+    private static IEnumerable<JsonElement> ItunesResults(JsonElement? response)
+    {
+        var results = response is { } root ? Property(root, "results") : default;
+        return results.ValueKind == JsonValueKind.Array ? results.EnumerateArray().ToArray() : [];
+    }
+
+    private static string? ItunesString(JsonElement item, string name)
+    {
+        var value = Property(item, name);
+        return value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString(),
+            JsonValueKind.Number => value.GetRawText(),
+            _ => null
+        };
+    }
+
+    private static Dictionary<string, object?> MapItunesSong(JsonElement item)
+    {
+        var trackId = ItunesString(item, "trackId") ?? string.Empty;
+        var artistId = ItunesString(item, "artistId");
+        var albumId = ItunesString(item, "collectionId");
+        return new Dictionary<string, object?>
+        {
+            ["id"] = trackId,
+            ["type"] = "song",
+            ["name"] = ItunesString(item, "trackName"),
+            ["artist_name"] = ItunesString(item, "artistName"),
+            ["album_name"] = ItunesString(item, "collectionName"),
+            ["artist_url"] = MusicArtistUrl(artistId),
+            ["duration_ms"] = Integer(item, "trackTimeMillis"),
+            ["release_date"] = ItunesString(item, "releaseDate"),
+            ["content_rating"] = ItunesRating(ItunesString(item, "trackExplicitness")),
+            ["artwork_url"] = ItunesString(item, "artworkUrl100"),
+            ["genre"] = ItunesString(item, "primaryGenreName"),
+            ["track_number"] = Integer(item, "trackNumber"),
+            ["disc_number"] = Integer(item, "discNumber"),
+            ["resource"] = albumId is null ? null : new { kind = "album", id = albumId }
+        };
+    }
+
+    private static Dictionary<string, object?> MapItunesAlbum(JsonElement item) => new()
+    {
+        ["id"] = ItunesString(item, "collectionId"),
+        ["name"] = ItunesString(item, "collectionName"),
+        ["artist_name"] = ItunesString(item, "artistName"),
+        ["artist_url"] = MusicArtistUrl(ItunesString(item, "artistId")),
+        ["track_count"] = Integer(item, "trackCount"),
+        ["release_date"] = ItunesString(item, "releaseDate"),
+        ["content_rating"] = ItunesRating(ItunesString(item, "collectionExplicitness")),
+        ["artwork_url"] = ItunesString(item, "artworkUrl100"),
+        ["genre"] = ItunesString(item, "primaryGenreName")
+    };
+
+    private static Dictionary<string, object?> MapItunesArtist(JsonElement item) => new()
+    {
+        ["id"] = ItunesString(item, "artistId"),
+        ["name"] = ItunesString(item, "artistName"),
+        ["artwork_url"] = ItunesString(item, "artworkUrl100")
+    };
+
+    private static string? MusicArtistUrl(string? id) =>
+        string.IsNullOrWhiteSpace(id) ? null : $"https://music.apple.com/artist/{Uri.EscapeDataString(id)}";
+
+    private static string? ItunesRating(string? rating) => rating?.ToLowerInvariant() switch
+    {
+        "explicit" => "explicit",
+        "cleaned" or "notexplicit" => "clean",
+        _ => null
+    };
+
+    private async Task<JsonElement?> LookupItunesAsync(string type, string id)
+    {
+        var entity = type.Equals("artist", StringComparison.OrdinalIgnoreCase) ? "album" :
+            type.Equals("album", StringComparison.OrdinalIgnoreCase) ? "song" : null;
+        var suffix = entity is null ? string.Empty : $"&entity={entity}&limit=200";
+        var response = await GetItunesAsync(
+            $"lookup?id={Uri.EscapeDataString(id)}&country={Uri.EscapeDataString(Storefront)}{suffix}");
+        if (response is not { } root) return null;
+        var results = ItunesResults(root).ToList();
+        if (type.Equals("song", StringComparison.OrdinalIgnoreCase))
+        {
+            var track = results.FirstOrDefault(item => ItunesString(item, "trackId") is not null);
+            return track.ValueKind == JsonValueKind.Object
+                ? JsonSerializer.SerializeToElement(MapItunesSong(track))
+                : null;
+        }
+        if (type.Equals("artist", StringComparison.OrdinalIgnoreCase))
+        {
+            var artist = results.FirstOrDefault(item => ItunesString(item, "artistId") is not null && ItunesString(item, "artistName") is not null);
+            return artist.ValueKind == JsonValueKind.Object
+                ? JsonSerializer.SerializeToElement(MapItunesArtist(artist))
+                : null;
+        }
+        if (type.Equals("album", StringComparison.OrdinalIgnoreCase))
+        {
+            var collection = results.FirstOrDefault(item => ItunesString(item, "collectionId") is not null);
+            if (collection.ValueKind != JsonValueKind.Object) return null;
+            var tracks = results.Where(item => ItunesString(item, "trackId") is not null).Select(MapItunesSong).ToList();
+            var album = MapItunesAlbum(collection);
+            album["title"] = album["name"];
+            album["tracks"] = tracks;
+            return JsonSerializer.SerializeToElement(album);
+        }
+        return null;
+    }
+
+    private async Task<List<Album>> LookupItunesArtistAlbumsAsync(string id)
+    {
+        var response = await GetItunesAsync(
+            $"lookup?id={Uri.EscapeDataString(id)}&country={Uri.EscapeDataString(Storefront)}&entity=album&limit=200");
+        return ItunesResults(response)
+            .Where(item => ItunesString(item, "collectionId") is not null)
+            .Select(MapItunesAlbum)
+            .Select(item => ParseSearchAlbum(JsonSerializer.SerializeToElement(item)))
+            .Where(album => Allowed(album.IsExplicit))
+            .ToList();
     }
 
     private static JsonElement Property(JsonElement element, string name) =>
@@ -303,6 +553,7 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
     {
         var id = String(element, "id") ?? string.Empty;
         var artist = String(element, "artist_name") ?? albumArtist ?? "Unknown Artist";
+        var resolvedAlbumId = albumId ?? AlbumIdFromResource(element);
         var cover = Artwork(element, 600) ?? (albumArtwork is { } artwork ? Artwork(artwork, 600) : null);
         var coverLarge = Artwork(element, 1200) ?? (albumArtwork is { } largeArtwork ? Artwork(largeArtwork, 1200) : null);
         return new Song
@@ -311,7 +562,7 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
             Artist = artist,
             ArtistId = ArtistIdFromUrl(String(element, "artist_url")),
             Album = String(element, "album_name") ?? albumName ?? "Unknown Album",
-            AlbumId = albumId is null ? null : $"ext-{Provider}-album-{albumId}",
+            AlbumId = resolvedAlbumId is null ? null : $"ext-{Provider}-album-{resolvedAlbumId}",
             Duration = Integer(element, "duration_ms") is int milliseconds ? milliseconds / 1000 : null,
             Track = track,
             DiscNumber = disc,
@@ -486,6 +737,7 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
     {
         if (!externalProvider.Equals(Provider, StringComparison.OrdinalIgnoreCase)) return null;
         var response = await GetAsync($"albums/{Uri.EscapeDataString(externalId)}?storefront={Uri.EscapeDataString(Storefront)}");
+        if (response is null) response = await LookupItunesAsync("album", externalId);
         if (response is not { } root) return null;
         var album = ParseAlbumDetails(root);
         album.Songs = album.Songs.Where(song => Allowed(song.IsExplicit)).ToList();
@@ -496,9 +748,10 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
     {
         if (!externalProvider.Equals(Provider, StringComparison.OrdinalIgnoreCase)) return null;
         var response = await GetAsync($"artists/{Uri.EscapeDataString(externalId)}/albums?storefront={Uri.EscapeDataString(Storefront)}&limit=1");
-        return response is { } root && Property(root, "artist").ValueKind == JsonValueKind.Object
-            ? ParseArtist(Property(root, "artist"))
-            : null;
+        if (response is { } root && Property(root, "artist").ValueKind == JsonValueKind.Object)
+            return ParseArtist(Property(root, "artist"));
+        var itunesArtist = await LookupItunesAsync("artist", externalId);
+        return itunesArtist is { } artist ? ParseArtist(artist) : null;
     }
 
     public async Task<List<Album>> GetArtistAlbumsAsync(string externalProvider, string externalId)
@@ -509,7 +762,13 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
         while (true)
         {
             var response = await GetAsync($"artists/{Uri.EscapeDataString(externalId)}/albums?storefront={Uri.EscapeDataString(Storefront)}&limit=100&offset={offset}");
-            if (response is not { } root) break;
+            if (response is not { } root)
+            {
+                var fallbackAlbums = await LookupItunesArtistAlbumsAsync(externalId);
+                var knownIds = albums.Select(album => album.ExternalId).ToHashSet(StringComparer.Ordinal);
+                albums.AddRange(fallbackAlbums.Where(album => !knownIds.Contains(album.ExternalId)));
+                break;
+            }
             var group = Property(root, "albums");
             var items = Property(group, "items");
             if (items.ValueKind == JsonValueKind.Array)
