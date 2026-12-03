@@ -44,6 +44,15 @@ public class AppleMusicMetadataServiceTests
     }
 
     [Fact]
+    public void FirstSubmitResult_ReadsDuplicateActiveResultFromAmDlErrorDetails()
+    {
+        using var json=JsonDocument.Parse("""{"error":{"code":"no_urls_accepted","message":"no URL was accepted","details":{"accepted":0,"rejected":1,"results":[{"status":"duplicate_active","existing_job_id":"job_123"}]}}}""");
+        var result=AppleMusicDownloadService.FirstSubmitResult(json.RootElement);
+        Assert.Equal("duplicate_active",result.GetProperty("status").GetString());
+        Assert.Equal("job_123",result.GetProperty("existing_job_id").GetString());
+    }
+
+    [Fact]
     public async Task SearchSongs_MapsAmDLSearchResults()
     {
         var handler=new StubHandler(_=>Json("""{"term":"a song","storefront":"us","songs":{"items":[{"id":"123","type":"song","name":"Song","url":"https://music.apple.com/us/song/123","artist_name":"Artist","album_name":"Album","duration_ms":185000,"release_date":"2024-01-03","content_rating":"clean","artwork_url":"https://img/{w}x{h}bb.jpg"}]}}"""));

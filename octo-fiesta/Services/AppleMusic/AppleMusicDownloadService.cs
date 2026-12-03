@@ -54,15 +54,22 @@ public sealed class AppleMusicDownloadService : BaseDownloadService
     {
         var link=BuildTrackUrl(_settings.Storefront,trackId,song.AlbumId,song.Album);
         using var submit=await _backend.PostAsJsonAsync("downloads",new { urls=new[]{link} },cancellationToken);
-        submit.EnsureSuccessStatusCode();
         using var submitted=JsonDocument.Parse(await submit.Content.ReadAsStringAsync(cancellationToken));
-        var result=submitted.RootElement.GetProperty("results").EnumerateArray().FirstOrDefault();
+        var result=FirstSubmitResult(submitted.RootElement);
         var resultStatus=result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("status",out var rs)?rs.GetString():null;
         var resource=result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("resource",out var resourceNode)?resourceNode:default;
         var resourceKind=resource.ValueKind==JsonValueKind.Object&&resource.TryGetProperty("kind",out var kindNode)?kindNode.GetString():null;
         var resourceId=resource.ValueKind==JsonValueKind.Object&&resource.TryGetProperty("id",out var resourceIdNode)?resourceIdNode.GetString():null;
+        var existingJobId=result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("existing_job_id",out var existingJobNode)?existingJobNode.GetString():null;
         var jobId=result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("job",out var jobNode)&&jobNode.ValueKind==JsonValueKind.Object&&jobNode.TryGetProperty("id",out var submittedJobId)
-            ?submittedJobId.GetString():null;
+            ?submittedJobId.GetString():existingJobId;
+        if(!submit.IsSuccessStatusCode&&!(resultStatus=="duplicate_active"&&!string.IsNullOrWhiteSpace(jobId)))
+        {
+            var error=submitted.RootElement.ValueKind==JsonValueKind.Object&&submitted.RootElement.TryGetProperty("error",out var errorNode)?errorNode:default;
+            var errorCode=error.ValueKind==JsonValueKind.Object&&error.TryGetProperty("code",out var codeNode)?codeNode.GetString():null;
+            var errorMessage=error.ValueKind==JsonValueKind.Object&&error.TryGetProperty("message",out var messageNode)?messageNode.GetString():null;
+            throw new HttpRequestException($"AMDL rejected the Apple Music download ({(int)submit.StatusCode} {submit.StatusCode}{(string.IsNullOrWhiteSpace(errorCode)?"":$", {errorCode}")}{(string.IsNullOrWhiteSpace(errorMessage)?"":$": {errorMessage}")}).",null,submit.StatusCode);
+        }
         if(string.IsNullOrWhiteSpace(jobId)&&resultStatus=="already_downloaded")
         {
             var existingPath=await GetCompletedLibraryTrackPathAsync(resourceKind,resourceId,trackId,cancellationToken);
@@ -110,6 +117,17 @@ public sealed class AppleMusicDownloadService : BaseDownloadService
             await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(_settings.PollIntervalSeconds,1,30)),cancellationToken);
         }
         throw new TimeoutException("Timed out waiting for the AMDL Apple Music download job.");
+    }
+
+    internal static JsonElement FirstSubmitResult(JsonElement response)
+    {
+        if(response.ValueKind==JsonValueKind.Object&&response.TryGetProperty("results",out var results)&&results.ValueKind==JsonValueKind.Array)
+            return results.EnumerateArray().FirstOrDefault();
+        if(response.ValueKind==JsonValueKind.Object&&response.TryGetProperty("error",out var error)&&error.ValueKind==JsonValueKind.Object&&
+           error.TryGetProperty("details",out var details)&&details.ValueKind==JsonValueKind.Object&&
+           details.TryGetProperty("results",out var errorResults)&&errorResults.ValueKind==JsonValueKind.Array)
+            return errorResults.EnumerateArray().FirstOrDefault();
+        return default;
     }
 
     private async Task<string> GetCompletedLibraryTrackPathAsync(string? resourceKind,string? resourceId,string trackId,CancellationToken cancellationToken)
