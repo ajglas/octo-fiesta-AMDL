@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -19,6 +20,7 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
     private readonly AppleMusicSettings _settings;
     private readonly SubsonicSettings _subsonic;
     private readonly ILogger<AppleMusicMetadataService> _logger;
+    private readonly ConcurrentDictionary<string, string> _albumIdsByNameAndArtist = new(StringComparer.OrdinalIgnoreCase);
 
     public AppleMusicMetadataService(
         IHttpClientFactory factory,
@@ -153,6 +155,53 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
         return Property(groupValue, "items");
     }
 
+    private static string? AlbumIdFromResource(JsonElement element)
+    {
+        var resource = Property(element, "resource");
+        return string.Equals(String(resource, "kind"), "album", StringComparison.OrdinalIgnoreCase)
+            ? String(resource, "id")
+            : null;
+    }
+
+    private static string AlbumLookupKey(string album, string artist) =>
+        $"{album.Trim().ToUpperInvariant()}\n{artist.Trim().ToUpperInvariant()}";
+
+    private async Task<string?> ResolveAlbumIdAsync(string? albumName, string? artistName)
+    {
+        if (string.IsNullOrWhiteSpace(albumName)) return null;
+        var artist = artistName?.Trim() ?? string.Empty;
+        var key = AlbumLookupKey(albumName, artist);
+        if (_albumIdsByNameAndArtist.TryGetValue(key, out var cachedId)) return cachedId;
+
+        var term = string.IsNullOrEmpty(artist) ? albumName : $"{albumName} {artist}";
+        var response = await SearchAsync(term, "albums", 50);
+        if (response is not { } root) return null;
+        var items = Items(root, "albums");
+        if (items.ValueKind != JsonValueKind.Array) return null;
+
+        var candidates = items.EnumerateArray().Select(ParseSearchAlbum).ToList();
+        var exactTitle = candidates.Where(album => string.Equals(album.Title.Trim(), albumName.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        var match = !string.IsNullOrEmpty(artist)
+            ? exactTitle.FirstOrDefault(album => string.Equals(album.Artist.Trim(), artist, StringComparison.OrdinalIgnoreCase))
+            : null;
+        match ??= exactTitle.Count == 1 ? exactTitle[0] : null;
+        if (string.IsNullOrWhiteSpace(match?.ExternalId)) return null;
+
+        _albumIdsByNameAndArtist[key] = match.ExternalId;
+        return match.ExternalId;
+    }
+
+    private static void AttachAlbumIds(IEnumerable<Song> songs, IReadOnlyList<Album> albums)
+    {
+        foreach (var song in songs)
+        {
+            var exactTitle = albums.Where(album => string.Equals(album.Title.Trim(), song.Album.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+            var match = exactTitle.FirstOrDefault(album => string.Equals(album.Artist.Trim(), song.Artist.Trim(), StringComparison.OrdinalIgnoreCase));
+            match ??= exactTitle.Count == 1 ? exactTitle[0] : null;
+            if (match is not null) song.AlbumId = match.Id;
+        }
+    }
+
     private static Song ParseSong(JsonElement element, string? albumId = null, string? albumName = null,
         string? albumArtist = null, int? track = null, int? disc = null, int? totalTracks = null,
         JsonElement? albumArtwork = null)
@@ -268,11 +317,21 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
 
     public async Task<List<Song>> SearchSongsAsync(string query, int limit = 20)
     {
-        var response = await SearchAsync(query, "songs", limit);
+        // The AMDL song hit includes the album title, but not its catalog ID.
+        // Include album hits in the same request so Album mode can identify the
+        // release and queue the remaining tracks without another search.
+        var response = await SearchAsync(query, "songs,albums", Math.Clamp(limit, 1, 50));
         var items = response is { } root ? Items(root, "songs") : default;
-        return items.ValueKind == JsonValueKind.Array
+        var songs = items.ValueKind == JsonValueKind.Array
             ? items.EnumerateArray().Select(item => ParseSong(item)).Where(song => Allowed(song.IsExplicit)).ToList()
             : new List<Song>();
+        if (response is { } searchRoot)
+        {
+            var albumItems = Items(searchRoot, "albums");
+            if (albumItems.ValueKind == JsonValueKind.Array)
+                AttachAlbumIds(songs, albumItems.EnumerateArray().Select(ParseSearchAlbum).ToList());
+        }
+        return songs;
     }
 
     public async Task<List<Album>> SearchAlbumsAsync(string query, int limit = 20)
@@ -301,14 +360,17 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
         var songs = Items(root, "songs");
         var albums = Items(root, "albums");
         var artists = Items(root, "artists");
+        var mappedAlbums = albums.ValueKind == JsonValueKind.Array
+            ? albums.EnumerateArray().Take(Math.Clamp(albumLimit, 1, 50)).Select(ParseSearchAlbum).Where(album => Allowed(album.IsExplicit)).ToList()
+            : new List<Album>();
+        var mappedSongs = songs.ValueKind == JsonValueKind.Array
+            ? songs.EnumerateArray().Take(Math.Clamp(songLimit, 1, 50)).Select(item => ParseSong(item)).Where(song => Allowed(song.IsExplicit)).ToList()
+            : new List<Song>();
+        AttachAlbumIds(mappedSongs, mappedAlbums);
         return new SearchResult
         {
-            Songs = songs.ValueKind == JsonValueKind.Array
-                ? songs.EnumerateArray().Take(Math.Clamp(songLimit, 1, 50)).Select(item => ParseSong(item)).Where(song => Allowed(song.IsExplicit)).ToList()
-                : new List<Song>(),
-            Albums = albums.ValueKind == JsonValueKind.Array
-                ? albums.EnumerateArray().Take(Math.Clamp(albumLimit, 1, 50)).Select(ParseSearchAlbum).Where(album => Allowed(album.IsExplicit)).ToList()
-                : new List<Album>(),
+            Songs = mappedSongs,
+            Albums = mappedAlbums,
             Artists = artists.ValueKind == JsonValueKind.Array
                 ? artists.EnumerateArray().Take(Math.Clamp(artistLimit, 1, 50)).Select(ParseArtist).ToList()
                 : new List<Artist>()
@@ -320,7 +382,9 @@ public sealed class AppleMusicMetadataService : IMusicMetadataService
         if (!externalProvider.Equals(Provider, StringComparison.OrdinalIgnoreCase)) return null;
         var response = await LookupAsync("song", externalId);
         if (response is not { } root || !string.Equals(String(root, "type"), "song", StringComparison.OrdinalIgnoreCase)) return null;
-        return ParseSong(root);
+        var albumId = AlbumIdFromResource(root) ?? await ResolveAlbumIdAsync(String(root, "album_name"), String(root, "artist_name"));
+        var song = ParseSong(root, albumId);
+        return Allowed(song.IsExplicit) ? song : null;
     }
 
     public async Task<Album?> GetAlbumAsync(string externalProvider, string externalId)
